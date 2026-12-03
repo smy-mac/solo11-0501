@@ -1,0 +1,174 @@
+[
+  [
+    "navigation",
+    "configure",
+    {
+      "id": "rules",
+      "length": 1000,
+      "width": 500,
+      "margin": 10,
+      "gap": 20,
+      "incompatible": [
+        [
+          "A",
+          "B"
+        ]
+      ],
+      "sides": {
+        "upper": {
+          "sill": 0,
+          "bed": 0,
+          "clearance": 10
+        },
+        "lower": {
+          "sill": 0,
+          "bed": 0,
+          "clearance": 10
+        }
+      }
+    }
+  ],
+  [
+    "water",
+    "configure",
+    {
+      "id": "water",
+      "pools": {
+        "upper": {
+          "volume": 420,
+          "points": [
+            [
+              0,
+              99
+            ],
+            [
+              500,
+              104
+            ]
+          ]
+        },
+        "lower": {
+          "volume": 100,
+          "points": [
+            [
+              0,
+              39
+            ],
+            [
+              500,
+              44
+            ]
+          ]
+        },
+        "chamber": {
+          "volume": 40,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              150,
+              150
+            ]
+          ]
+        },
+        "saving": {
+          "volume": 40,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              150,
+              150
+            ]
+          ]
+        }
+      },
+      "paths": {
+        "reuse": {
+          "source": "saving",
+          "destination": "chamber",
+          "valve": "reuse"
+        },
+        "fill": {
+          "source": "upper",
+          "destination": "chamber",
+          "valve": "fill"
+        },
+        "drain": {
+          "source": "chamber",
+          "destination": "lower",
+          "valve": "drain"
+        },
+        "store": {
+          "source": "chamber",
+          "destination": "saving",
+          "valve": "store"
+        },
+        "supply": {
+          "source": "upper",
+          "destination": "saving",
+          "valve": "supply"
+        },
+        "bleed": {
+          "source": "saving",
+          "destination": "lower",
+          "valve": "bleed"
+        }
+      }
+    }
+  ],
+  [
+    "equipment",
+    "configure",
+    {
+      "id": "equipment",
+      "tolerance": 3,
+      "devices": {
+        "upper": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "lower": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "reuse": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "fill": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "drain": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "store": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "supply": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        },
+        "bleed": {
+          "position": "closed",
+          "witness": "合成初始定位",
+          "limit": 200
+        }
+      }
+    }
+  ]
+]
