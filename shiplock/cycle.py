@@ -8,6 +8,11 @@ def active(s):
     return s.get('cycle', row[0]) if row else None
 
 
+def occupied(s):
+    row = s.db.execute('SELECT plan FROM occupancy').fetchone()
+    return s.get('plan', row[0]) if row else None
+
+
 def suspend(s, c, reason, detail=None):
     if c['plan']:
         p = s.get('plan', c['plan'])
@@ -66,6 +71,7 @@ def grant(s, c, plan, review=False):
     equipment.stationary(s)
     other = active(s)
     require(not other or other['id'] == c['id'], 'CHAMBER_BUSY')
+    require(not occupied(s), 'CHAMBER_COMMITTED')
     validate(s, c, plan, drafts=review)
     snapshot = versions(s)
     snapshot.update({f'ship:{m["ship"]}': s.get('ship', m['ship'])['version'] for m in c['members']})

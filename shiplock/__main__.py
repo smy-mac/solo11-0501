@@ -5,8 +5,8 @@ from pathlib import Path
 from . import audit, demo, equipment, navigation, water
 from .store import Store
 
-HELP = dict(zip('configure register apply group cancel enter exit sound-draft review plan release transfer issue receipt defect isolate repair witness restore'.split(),
-                '装载配置 登记船舶 受理申请 核定编组 撤下待进船 实际进闸 实际离闸 复测吃水 复核循环 水量预留 释放预留 实际转水 动作发令 动作回执 登记缺陷 隔离设备 检修工单 行程见证 设备复役'.split()))
+HELP = dict(zip('configure register apply group cancel enter exit sound-draft review plan release transfer fill issue receipt defect isolate repair witness restore'.split(),
+                '装载配置 登记船舶 受理申请 核定编组 撤下待进船 实际进闸 实际离闸 复测吃水 复核循环 水量预留 释放预留 实际转水 节水池补水工单 动作发令 动作回执 登记缺陷 隔离设备 检修工单 行程见证 设备复役'.split()))
 
 
 def database(parser):

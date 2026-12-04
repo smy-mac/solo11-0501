@@ -54,11 +54,17 @@ class Store:
             CREATE TABLE IF NOT EXISTS chamber(slot INTEGER PRIMARY KEY CHECK(slot=1), cycle TEXT UNIQUE NOT NULL,
                 kind TEXT GENERATED ALWAYS AS ('cycle') STORED,
                 FOREIGN KEY(kind,cycle) REFERENCES entities(kind,id));
+            CREATE TABLE IF NOT EXISTS occupancy(slot INTEGER PRIMARY KEY CHECK(slot=1), plan TEXT UNIQUE NOT NULL,
+                kind TEXT GENERATED ALWAYS AS ('plan') STORED,
+                FOREIGN KEY(kind,plan) REFERENCES entities(kind,id));
             PRAGMA user_version=1;
             COMMIT;''')
         elif version != 1:
             self.db.close()
             raise ValueError(f'不支持的数据库版本 {version}')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS occupancy(slot INTEGER PRIMARY KEY CHECK(slot=1),
+            plan TEXT UNIQUE NOT NULL, kind TEXT GENERATED ALWAYS AS ('plan') STORED,
+            FOREIGN KEY(kind,plan) REFERENCES entities(kind,id))''')
 
     def __enter__(self):
         return self

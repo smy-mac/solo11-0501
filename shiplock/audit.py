@@ -51,6 +51,10 @@ def reconcile(store, seq):
     for ident, row in state['pool'].items():
         if expected[ident] != row['volume']:
             differences.append(['balance', ident])
+    for ident, row in state['plan'].items():
+        live = any(x['plan'] == ident and x.get('active') for x in state['occupancy'].values())
+        if bool(row.get('occupancy')) != live:
+            differences.append(['occupancy_plan', ident])
     for ident, row in state['segment'].items():
         if moved[ident] != row['transferred'] or row['amount'] != row['transferred']+row['remaining']:
             differences.append(['segment', ident])
@@ -135,6 +139,9 @@ def reconcile(store, seq):
             differences.append(['locations'])
         if sorted(eligible) != [x[0] for x in store.db.execute('SELECT cycle FROM chamber')]:
             differences.append(['chamber'])
+        held = [(p['plan'],) for p in state['occupancy'].values() if p.get('active')]
+        if sorted(held) != store.db.execute('SELECT plan FROM occupancy').fetchall():
+            differences.append(['occupancy'])
     return dict(ok=not differences, code='OK' if not differences else 'AUDIT_DIFFERENCE', differences=differences,
                 seq=events[-1]['seq'] if events else 0, volumes=dict(expected), reservations=dict(committed),
                 state=state, events=events)
@@ -142,7 +149,7 @@ def reconcile(store, seq):
 
 KINDS = {
     'navigation': ('rules', 'ship', 'draft', 'application', 'cycle', 'membership', 'passage_receipt', 'authorization'),
-    'water': ('water_config', 'pool', 'calibration', 'path', 'plan', 'segment', 'transfer_receipt', 'ledger'),
+    'water': ('water_config', 'pool', 'calibration', 'path', 'plan', 'segment', 'transfer_receipt', 'ledger', 'occupancy'),
     'equipment': ('equipment_config', 'device', 'action', 'action_receipt', 'defect', 'work', 'witness', 'witness_conflict'),
 }
 

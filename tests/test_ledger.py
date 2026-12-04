@@ -200,3 +200,245 @@ class Ledger(unittest.TestCase):
             draft = dict(id='X', draft=21, observer='observer')
             self.assertEqual(conn.command('navigation','sound-draft',draft, **(options | {'command_id':'stale'}))['code'], 'STALE_VERSION')
             self.assertTrue(audit.check(conn)['ok'])
+
+
+class Replenishment(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / 'fill.sqlite'
+        self.db = store.Store(self.path)
+        self.addCleanup(self.db.db.close)
+        self.s = demo.Scenario(self.db)
+
+    def configure(self, chamber_top=None, store_limit=None, supply_limit=None):
+        spec = json.loads(demo.FIXTURE.read_text())
+        for domain, operation, body in spec:
+            if domain == 'water' and chamber_top:
+                body['pools']['chamber']['points'] = [[0, 0], [chamber_top, 150]]
+            if domain == 'equipment':
+                if store_limit:
+                    body['devices']['store']['limit'] = store_limit
+                if supply_limit:
+                    body['devices']['supply']['limit'] = supply_limit
+            self.s.run(domain, operation, **body)
+
+    def move(self, ident, goal):
+        action = f'move-{self.s.counter+1}'
+        self.s.run('equipment', 'issue', id=ident, position=goal, action=action, operator='值班员')
+        return self.s.run('equipment', 'receipt', id=ident, action=action, receipt=action,
+                          outcome='completed', generation=self.s.state('device', ident)['generation'])
+
+    def walk(self, plan):
+        """Open, actually transfer the whole segment, close; return receipts."""
+        record = self.db.get('plan', plan)
+        for index, ident in enumerate(record['segments']):
+            step = self.db.get('segment', ident)
+            self.move(step['path'], 'open')
+            self.s.run('water', 'transfer', id=plan, segment=ident, litres=step['remaining'],
+                       receipt=f'water-{self.s.counter+1}', authorization=None)
+            self.move(step['path'], 'closed')
+        return record
+
+    def command(self, data, command_id):
+        return self.db.command('water', 'fill', data, command_id=command_id, at=demo.CLOCK,
+                               received=demo.CLOCK, expected=0)
+
+    def test_staged_replenishment_keeps_chamber_within_limit(self):
+        self.configure(chamber_top=50, store_limit=8)
+        receipt = self.s.run('water', 'fill', id='topup', litres=20, routes=['fill', 'store'], operator='值班员')
+        record = self.db.get('plan', 'topup')
+        self.assertEqual(record['route'], 'STAGED')
+        self.assertEqual(receipt['result']['basis']['choice'], 'STAGED')
+        self.assertEqual(receipt['result']['basis']['reason'], 'PRESERVE_DIRECT_CAPACITY')
+        self.assertEqual([self.db.get('segment', ident)['amount'] for ident in record['segments']],
+                         [10, 10, 10, 10])
+        for line in record['projection']:
+            self.assertLessEqual(line['chamber']['litres'], 50)
+        self.walk('topup')
+        self.assertEqual(self.db.get('pool', 'chamber')['volume'], 40)
+        self.assertEqual(self.db.get('pool', 'saving')['volume'], 60)
+        self.assertFalse(self.db.db.execute('SELECT 1 FROM occupancy').fetchall())
+        self.assertEqual(self.db.get('plan', 'topup')['status'], 'completed')
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_wear_shortfall_rejects_without_side_effects(self):
+        self.configure(chamber_top=50, store_limit=4)
+        before = {p['id']: p['volume'] for p in self.db.all('pool')}
+        receipt = self.command(dict(id='topup', litres=20, routes=['fill', 'store'], operator='值班员'), 'cmd')
+        self.assertEqual(receipt['code'], 'NO_VIABLE_ROUTE')
+        self.assertEqual(receipt['detail']['refused'][0]['code'], 'WEAR_LIMIT')
+        after = {p['id']: p['volume'] for p in self.db.all('pool')}
+        self.assertEqual(before, after)
+        self.assertIsNone(self.db.get('plan', 'topup', True))
+        self.assertFalse(self.db.db.execute('SELECT 1 FROM occupancy').fetchall())
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_default_route_protects_direct_valve(self):
+        self.configure(supply_limit=3)
+        first = self.s.run('water', 'fill', id='first', litres=20, routes=['supply', 'fill', 'store'], operator='值班员')
+        self.assertEqual(first['result']['route'], 'STAGED')
+        self.assertEqual(first['result']['basis']['wear'], {'fill': 200, 'store': 200})
+        self.assertEqual(first['result']['basis']['trips'], {'fill': 2, 'store': 2})
+        self.walk('first')
+        self.assertEqual(self.db.get('device', 'supply')['wear'], 0)
+        second = self.s.run('water', 'fill', id='second', litres=1, routes=['supply'], operator='值班员')
+        self.assertEqual(second['result']['route'], 'DIRECT')
+        self.assertEqual(second['result']['basis']['choice'], 'DIRECT')
+        self.assertEqual(second['result']['basis']['reason'], 'DIRECT_ONLY')
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_direct_after_staged_needs_a_fresh_spare_trip(self):
+        self.configure()
+        first = self.s.run('water', 'fill', id='first', litres=20, routes=['supply'], operator='值班员')
+        self.assertEqual(first['result']['route'], 'DIRECT')
+        self.walk('first')
+        self.assertEqual(self.db.get('device', 'supply')['wear'], 2)
+        self.assertEqual(self.db.get('device', 'supply')['limit'], 200)
+        second = self.s.run('water', 'fill', id='second', litres=1, routes=['supply'], operator='值班员')
+        self.assertEqual(second['result']['route'], 'DIRECT')
+
+    def test_supply_three_trips_prefers_staging(self):
+        self.configure(supply_limit=3)
+        receipt = self.s.run('water', 'fill', id='topup', litres=1, routes=['supply'], operator='值班员')
+        self.assertEqual(receipt['result']['route'], 'DIRECT')
+        self.walk('topup')
+        supply = self.db.get('device', 'supply')
+        self.assertEqual(supply['wear'], 2)
+        self.assertTrue(supply['wear'] - supply['baseline'] < supply['limit'])
+        self.assertEqual(supply['limit'] - supply['wear'], 1)
+        self.s.run('equipment', 'issue', id='supply', position='open', action='last', operator='值班员')
+        self.s.run('equipment', 'receipt', id='supply', action='last', receipt='last', outcome='completed',
+                   generation=supply['generation'])
+        supply = self.db.get('device', 'supply')
+        self.assertEqual(supply['wear'], supply['limit'])
+        self.s.run('equipment', 'issue', 'WEAR_LIMIT', id='supply', position='closed',
+                   action='worn', operator='值班员')
+        self.s.run('water', 'fill', id='staged', litres=1, routes=['fill', 'store'], operator='值班员')
+        self.assertEqual(self.db.get('plan', 'staged')['route'], 'STAGED')
+        self.assertEqual(self.db.get('plan', 'staged')['basis']['reason'], 'PRESERVE_DIRECT_CAPACITY')
+        self.assertEqual(self.db.get('device', 'supply')['wear'], 3)
+        blocked = self.db.command('water', 'fill', dict(id='again', litres=1, routes=['supply'],
+                                                          operator='值班员'),
+                                  command_id='again', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+        self.assertEqual(blocked['code'], 'NO_VIABLE_ROUTE')
+        self.assertEqual(blocked['detail']['refused'][0]['code'], 'ROUTE_UNAVAILABLE')
+        self.assertEqual(blocked['detail']['refused'][1]['code'], 'WEAR_LIMIT')
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_occupancy_blocks_navigation_and_other_transfers(self):
+        self.configure()
+        self.s.run('water', 'fill', id='topup', litres=2, routes=['fill', 'store'], operator='值班员')
+        record = self.db.get('plan', 'topup')
+        fill, store = (self.db.get('segment', x) for x in record['segments'])
+        self.move('fill', 'open')
+        self.s.run('water', 'transfer', id='topup', segment='topup:0', litres=2, receipt='w1', authorization=None)
+        self.move('fill', 'closed')
+        self.assertEqual(self.db.get('pool', 'chamber')['volume'], 42)
+        self.assertEqual(water.surface(self.db, 'lower'), 40)
+        self.s.group('handover', ['E'])
+        joint = self.db.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                      segments=[dict(path='fill', litres=60)]),
+                                command_id='joint', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+        self.assertEqual(joint['code'], 'CHAMBER_BUSY')
+        self.assertIsNone(self.db.get('plan', 'handover-water', True))
+        self.s.run('equipment', 'issue', 'CHAMBER_COMMITTED', id='upper', position='open',
+                   action='gate', operator='值班员')
+        other = self.db.command('water', 'plan', dict(id='other', segments=[dict(path='store', litres=1)]),
+                                command_id='other', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+        self.assertEqual(other['code'], 'OK')
+        self.move('store', 'open')
+        blocked = self.db.command('water', 'transfer', dict(id='other', segment='other:0', litres=1,
+                                                             receipt='other-w'), command_id='other-w',
+                                  at=demo.CLOCK, received=demo.CLOCK, expected=1)
+        self.assertEqual(blocked['code'], 'CHAMBER_COMMITTED')
+        self.move('store', 'closed')
+        self.s.run('water', 'release', id='other')
+        self.move('store', 'open')
+        self.s.run('water', 'transfer', id='topup', segment='topup:1', litres=2, receipt='w2', authorization=None)
+        self.assertEqual(self.db.get('pool', 'chamber')['volume'], 40)
+        self.assertEqual(self.db.get('pool', 'saving')['volume'], 42)
+        self.assertTrue(self.db.db.execute('SELECT 1 FROM occupancy').fetchall())
+        joint = self.db.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                      segments=[dict(path='fill', litres=60)]),
+                                command_id='joint-2', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+        self.assertEqual(joint['code'], 'CHAMBER_BUSY')
+        self.move('store', 'closed')
+        joint = self.db.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                      segments=[dict(path='fill', litres=60)]),
+                                command_id='joint-3', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+        self.assertEqual(joint['code'], 'OK')
+        self.assertEqual(self.db.get('cycle', 'handover')['status'], 'authorized')
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_started_fill_refuses_plain_release_and_replays_receipt(self):
+        self.configure(chamber_top=50, store_limit=8)
+        self.s.run('water', 'fill', id='topup', litres=20, routes=['fill', 'store'], operator='值班员')
+        record = self.db.get('plan', 'topup')
+        step = self.db.get('segment', record['segments'][0])
+        self.move('fill', 'open')
+        receipt = self.s.run('water', 'transfer', id='topup', segment='topup:0', litres=5,
+                             receipt='w1', authorization=None)
+        self.s.run('water', 'release', 'RESERVATION_STARTED', id='topup')
+        self.assertTrue(self.db.db.execute('SELECT 1 FROM occupancy').fetchall())
+        replay = self.db.command('water', 'transfer', dict(id='topup', segment='topup:0', litres=5,
+                                                            receipt='w1', authorization=None),
+                                 command_id='replay', at=demo.CLOCK, received=demo.CLOCK,
+                                 expected=2)
+        self.assertEqual(replay['code'], 'DUPLICATE_RECEIPT')
+        original = audit.replay(self.db, receipt['seq'])[1][-1]
+        again = self.db.command('water', 'transfer', original['request']['data'],
+                                command_id=original['command'], at=demo.CLOCK, received=demo.CLOCK,
+                                expected=original['request']['expected'])
+        self.assertEqual(again, receipt)
+        self.move('fill', 'closed')
+        self.assertTrue(audit.check(self.db)['ok'])
+
+    def test_handover_across_reopen_keeps_occupancy_until_close(self):
+        self.configure()
+        self.s.run('water', 'fill', id='topup', litres=2, routes=['fill', 'store'], operator='值班员')
+        record = self.db.get('plan', 'topup')
+        self.move('fill', 'open')
+        self.s.run('water', 'transfer', id='topup', segment='topup:0', litres=2, receipt='w1', authorization=None)
+        self.move('fill', 'closed')
+        self.assertEqual(self.db.get('pool', 'chamber')['volume'], 42)
+        self.assertEqual(water.surface(self.db, 'lower'), 40)
+        self.assertLessEqual(abs(water.surface(self.db, 'chamber') - water.surface(self.db, 'lower')), 3)
+        self.db.db.close()
+        with store.Store(self.path) as reopened:
+            self.assertEqual(reopened.db.execute('SELECT plan FROM occupancy').fetchone(), ('topup',))
+            self.s = demo.Scenario(reopened)
+            self.s.counter = audit.replay(reopened)[1][-1]['seq']
+            self.s.run('navigation', 'register', id='deep', length=200, width=100, draft=29, category='A')
+            self.s.run('navigation', 'apply', id='app-deep', ship='deep', direction='up', priority=1, sequence=0)
+            self.s.run('navigation', 'group', id='handover', direction='up',
+                       positions={'app-deep': [10, 10]}, exit_order=['deep'])
+            joint = reopened.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                            segments=[dict(path='fill', litres=60)]),
+                                     command_id='joint', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+            self.assertEqual(joint['code'], 'CHAMBER_BUSY')
+            self.assertIsNone(reopened.get('plan', 'handover-water', True))
+            step = reopened.get('segment', record['segments'][1])
+            self.move('store', 'open')
+            self.s.run('water', 'transfer', id='topup', segment='topup:1', litres=2, receipt='w2', authorization=None)
+            self.assertEqual(reopened.get('pool', 'chamber')['volume'], 40)
+            self.assertEqual(reopened.get('pool', 'saving')['volume'], 42)
+            joint = reopened.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                            segments=[dict(path='fill', litres=60)]),
+                                     command_id='joint-2', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+            self.assertEqual(joint['code'], 'CHAMBER_BUSY')
+            self.move('store', 'closed')
+            self.assertIsNone(reopened.db.execute('SELECT plan FROM occupancy').fetchone())
+            joint = reopened.command('water', 'plan', dict(id='handover-water', cycle='handover',
+                                                            segments=[dict(path='fill', litres=60)]),
+                                     command_id='joint-3', at=demo.CLOCK, received=demo.CLOCK, expected=0)
+            self.assertEqual(joint['code'], 'OK')
+            self.assertEqual(reopened.get('cycle', 'handover')['status'], 'authorized')
+            self.assertEqual(reopened.get('plan', 'topup')['status'], 'completed')
+            state = audit.replay(reopened)[0]
+            for ident in ('topup:0', 'topup:1'):
+                lines = [line for line in state['ledger'].values() if line['segment'] == ident]
+                self.assertEqual(len(lines), 2)
+                amount = state['segment'][ident]['amount']
+                self.assertEqual(sorted(line['delta'] for line in lines), sorted([-amount, amount]))
+            self.assertTrue(audit.check(reopened)['ok'], audit.check(reopened)['differences'])

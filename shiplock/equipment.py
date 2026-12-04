@@ -45,6 +45,8 @@ def interlock(s, dev, goal, *, pending=None, trial=False):
         qualify(dev)
     if goal == 'open':
         if dev['role'] == 'gate':
+            from .cycle import occupied
+            require(not occupied(s), 'CHAMBER_COMMITTED')
             equal(s, dev['id'])
         for other in s.all('device'):
             if other['id'] != dev['id']:
@@ -107,7 +109,11 @@ def receipt(s, d):
         interrupt(s, dev, exc.code)
         return dict(decision='MECHANICAL_CONFLICT', action=action['id'], reason=exc.code)
     s.update('device', dev, pending=None, position=action['goal'], wear=dev['wear']+1)
-    return s.update('action', action, state='completed', receipt=d['receipt'], ended=s.at)
+    action = s.update('action', action, state='completed', receipt=d['receipt'], ended=s.at)
+    if action['goal'] == 'closed':
+        from .water import close_occupancy
+        close_occupancy(s, s.get('device', action['device']))
+    return action
 
 
 def defect(s, d):
