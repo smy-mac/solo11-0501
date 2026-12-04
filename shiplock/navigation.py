@@ -55,11 +55,138 @@ def check_berth(config, ship, position, selected):
                 y+width+gap <= py or py+prior['width']+gap <= y, 'BERTH_CLEARANCE')
 
 
+def band_separated(config, ship, position, other, other_position):
+    """True when the two rectangles keep the gap on the transverse axis."""
+    x, y = position
+    ox, oy = other_position
+    return (y + ship['width'] + config['gap'] <= oy
+            or oy + other['width'] + config['gap'] <= y)
+
+
+def entry_blocker(config, ship, position, occupied):
+    """Parked vessel that the entry sweep (from x=0 at fixed y) cannot clear."""
+    x, y = position
+    for other, other_position in occupied:
+        if band_separated(config, ship, position, other, other_position):
+            continue
+        if x + ship['length'] + config['gap'] > other_position[0]:
+            return other
+    return None
+
+
+def exit_blocker(config, ship, position, remaining):
+    """Vessel still inside that blocks the exit sweep (toward x=length at fixed y)."""
+    x, y = position
+    for other, other_position in remaining:
+        if band_separated(config, ship, position, other, other_position):
+            continue
+        if other_position[0] + other['length'] + config['gap'] > x:
+            return other
+    return None
+
+
+CANDIDATE_REJECTS = {'BERTH_BOUNDARY', 'INCOMPATIBLE', 'BERTH_CLEARANCE', 'PASSAGE_BLOCKED'}
+
+
+def exit_routing(config, head, selected):
+    """Topological exit order (queue order breaks ties) and collateral count."""
+    pairs = {(head[i]['ship'], head[j]['ship'])
+             for i in range(len(head)) for j in range(len(head)) if i != j
+             if not band_separated(config, selected[i][0], selected[i][1],
+                                   selected[j][0], selected[j][1])
+             and selected[j][1][0] + selected[j][0]['length'] + config['gap'] <= selected[i][1][0]}
+    order, remaining = [], set(range(len(head)))
+    while remaining:
+        pick = next((i for i in range(len(head)) if i in remaining
+                     and not any((head[a]['ship'], head[i]['ship']) in pairs for a in remaining)), None)
+        require(pick is not None, 'NO_FEASIBLE_LAYOUT')
+        order.append(head[pick]['ship'])
+        remaining.remove(pick)
+    return order, sorted(pairs)
+
+
+def selection_note(best, feasible):
+    if len(feasible) == 1:
+        return '仅有一个候选组合能完成全组进出闸，按该唯一可行布置签发。'
+    rivals = '；'.join(f"候选组合 {f['ranks']} 连带滞留 {f['collateral']} 艘次"
+                      for f in feasible if f is not best)
+    return (f"默认取舍为先最小化单船滞留时被连带堵住的船数、再按各船现场候选偏好排序："
+            f"选中组合偏好序 {best['ranks']}、连带滞留 {best['collateral']} 艘次；{rivals}。")
+
+
+def group_by_candidates(s, d, config, direction, queue):
+    offers = d['candidates']
+    require(isinstance(offers, dict) and offers, 'EMPTY_GROUP')
+    head = queue[:len(offers)]
+    missing = next((app['id'] for app in head if app['id'] not in offers), None)
+    require(missing is None, 'QUEUE_WAITING', application=missing)
+    unknown = set(offers) - {app['id'] for app in head}
+    require(not unknown, 'APPLICATION_UNAVAILABLE')
+    for ident in offers:
+        require(isinstance(offers[ident], list) and offers[ident]
+                and all(isinstance(pos, list) and len(pos) == 2 for pos in offers[ident]), 'EMPTY_GROUP')
+    evidence = {app['id']: [] for app in head}
+    feasible = []
+
+    def search(index, selected, ranks):
+        if index == len(head):
+            order, pairs = exit_routing(config, head, selected)
+            feasible.append(dict(ranks=list(ranks), collateral=len(pairs),
+                                 positions=[pos for _, pos in selected],
+                                 dependencies=[dict(blocking=a, blocked=b) for a, b in pairs],
+                                 exit_order=order))
+            return
+        app, ship = head[index], s.get('ship', head[index]['ship'])
+        for rank, pos in enumerate(offers[app['id']]):
+            try:
+                check_berth(config, ship, pos, selected)
+                blocker = entry_blocker(config, ship, pos, selected)
+                if blocker is not None:
+                    raise Reject('PASSAGE_BLOCKED', blocked_by=blocker['id'])
+            except Reject as exc:
+                require(exc.code in CANDIDATE_REJECTS, 'INVALID_CANDIDATE')
+                evidence[app['id']].append(dict(rank=rank, position=pos, reason=exc.code, **exc.detail))
+                continue
+            search(index + 1, selected + [(ship, pos)], ranks + [rank])
+
+    search(0, [], [])
+    require(feasible, 'NO_FEASIBLE_LAYOUT', evidence=evidence)
+    best = min(feasible, key=lambda f: (f['collateral'], tuple(f['ranks'])))
+    members, selection = [], []
+    for index, app in enumerate(head):
+        ship = s.get('ship', app['ship'])
+        pos = best['positions'][index]
+        selection.append(dict(application=app['id'], ship=ship['id'], rank=best['ranks'][index], position=pos))
+        members.append(dict(application=app['id'], ship=ship['id'], position=pos, draft_version=ship['version'],
+                            state='waiting', detention=None))
+    route = dict(mode='candidate', rule='minimize_collateral_then_preference',
+                 candidates={app['id']: offers[app['id']] for app in head},
+                 preference=best['ranks'], collateral=best['collateral'],
+                 dependencies=best['dependencies'], exit_order=best['exit_order'],
+                 selection=selection, considered=feasible, evidence=evidence,
+                 why=selection_note(best, feasible))
+    result = s.put('cycle', d['id'], direction=direction, members=members, exit_order=best['exit_order'],
+                   queue=[x['id'] for x in queue], decisions=[], rules=config['version'],
+                   status='pending', phase='entry', plan=None, started=False,
+                   authorization=None, reason=None, route=route)
+    for member in members:
+        app = s.get('application', member['application'])
+        s.update('application', app, state='grouped', cycle=result['id'])
+        s.put('membership', f"{result['id']}:{app['id']}", application=app['id'], cycle=result['id'],
+              ship=app['ship'], position=member['position'])
+    return result
+
+
 def group(s, d):
     require(not s.get('cycle', d['id'], True), 'ALREADY_EXISTS')
     config = rules(s)
     direction = d['direction']
     require(direction in SIDES, 'INVALID_DIRECTION')
+    if 'candidates' in d:
+        require('positions' not in d and 'exit_order' not in d, 'MIXED_GROUP_MODE')
+        queue = sorted((x for x in s.all('application') if x['direction'] == direction and x['state'] == 'queued'),
+                       key=lambda x: (-x['priority'], x['sequence'], x['id']))
+        return group_by_candidates(s, d, config, direction, queue)
     positions = d['positions']
     require(isinstance(positions, dict) and positions, 'EMPTY_GROUP')
     queue = sorted((x for x in s.all('application') if x['direction'] == direction and x['state'] == 'queued'),
@@ -132,12 +259,24 @@ def move(s, d, entering):
     require(c['status'] == 'authorized' and c['phase'] == ('entry' if entering else 'exit'), 'CYCLE_NOT_READY')
     require(d['authorization'] == c['authorization'], 'OLD_AUTHORIZATION')
     pending = {m['ship']: m for m in c['members'] if m['state'] == ('waiting' if entering else 'inside')}
-    order = list(pending) if entering else c['exit_order']
-    first = next((ident for ident in order if ident in pending), None)
-    require(first is not None and first == d['ship'], 'PASSAGE_ORDER')
-    member = pending[first]
+    routed = c.get('route') is not None
+    if entering or not routed:
+        order = list(pending) if entering else c['exit_order']
+        first = next((ident for ident in order if ident in pending), None)
+        require(first is not None and first == d['ship'], 'PASSAGE_ORDER')
+    member = pending.get(d['ship'])
+    require(member is not None, 'PASSAGE_ORDER')
+    first = member['ship']
     ship = s.get('ship', first)
     s.basis[f'ship:{first}'] = ship['version']
+    if not entering:
+        # The planned order is only the initial feasible arrangement: adjudicate real positions.
+        others = [(s.get('ship', m['ship']), m['position'])
+                  for m in c['members'] if m['state'] == 'inside' and m['ship'] != first]
+        if routed:
+            blocker = exit_blocker(rules(s), ship, member['position'], others)
+            if blocker is not None:
+                raise Reject('PASSAGE_BLOCKED', ship=first, blocked_by=blocker['id'])
     passage(s, side, ship)
     location = s.db.execute('SELECT cycle FROM locations WHERE ship=?', (first,)).fetchone()
     require(location is None if entering else location == (c['id'],), 'SHIP_LOCATION')

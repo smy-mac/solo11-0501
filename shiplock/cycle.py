@@ -108,6 +108,7 @@ def recheck(s):
         if c['phase'] == 'completed':
             continue
         dirty = False
+        routed = c.get('route') is not None
         for member in c['members']:
             if member['state'] != 'inside':
                 continue
@@ -117,6 +118,13 @@ def recheck(s):
             try:
                 navigation.depth(s, side, ship)
                 if c['phase'] == 'exit':
+                    if routed:
+                        others = [(s.get('ship', m['ship']), m['position'])
+                                  for m in c['members']
+                                  if m['state'] == 'inside' and m['ship'] != member['ship']]
+                        blocker = navigation.exit_blocker(navigation.rules(s), ship, member['position'], others)
+                        if blocker is not None:
+                            raise Reject('PASSAGE_BLOCKED', ship=ship['id'], blocked_by=blocker['id'])
                     navigation.passage(s, side, ship)
             except Reject as exc:
                 basis = versions(s)
