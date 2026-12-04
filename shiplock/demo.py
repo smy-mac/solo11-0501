@@ -72,6 +72,25 @@ class Scenario:
             positions[f'app-{ident}'] = [10+index*220, 10]
         self.run('navigation', 'group', id=cycle, direction=direction, positions=positions, exit_order=ships)
 
+    def upbound_pause(self, cycle='halt', ships=('P', 'Q'), draft=29):
+        """Two upbound ships inside, fill plan of 62 L with 30 L measured, then an operator pause."""
+        positions = {}
+        for index, ident in enumerate(ships):
+            self.run('navigation', 'register', id=ident, length=200, width=100, draft=draft, category='A')
+            self.run('navigation', 'apply', id=f'app-{ident}', ship=ident, direction='up',
+                     priority=1, sequence=index)
+            positions[f'app-{ident}'] = [10+index*220, 10]
+        self.run('navigation', 'group', id=cycle, direction='up', positions=positions,
+                 exit_order=list(ships))
+        self.plan(f'{cycle}-water', [('fill', 62)], cycle)
+        self.move_device('lower', 'open')
+        for ident in ships:
+            self.passage(cycle, ident, 'lower', 'enter')
+        self.move_device('lower', 'closed')
+        self.transfer(f'{cycle}-water', 0, 'fill', 30)
+        # transfer() closes the fill valve itself: valves are now secured before the pause.
+        return self.run('navigation', 'review', id=cycle, pause=True)
+
     def passage(self, cycle, ship, side, operation, code='OK'):
         return self.run('navigation', operation, code, id=cycle, ship=ship, side=side, operator='调度员',
                         authorization=self.state('cycle', cycle)['authorization'], receipt=f'pass-{self.counter+1}')
@@ -154,3 +173,22 @@ def demo(store):
     audit = check(store)
     return dict(ok=audit['ok'], volumes=audit['volumes'], receipts=s.receipts,
                 cycles=list(audit['state']['cycle'].values()))
+
+
+def _reissue_options():
+    return [dict(side='upper', segments=[dict(path='fill', litres=32)]),
+            dict(side='lower', segments=[dict(path='drain', litres=30)])]
+
+
+def reissue_demo(store, *, only=None, redraft=None):
+    """Loaded-pause reissue drill on the fixture calibration; returns the full command trail."""
+    s = Scenario(store)
+    s.configure()
+    s.upbound_pause()
+    if redraft is not None:
+        ship, draft = redraft
+        s.run('navigation', 'sound-draft', id=ship, draft=draft, observer='复测员')
+    options = _reissue_options()
+    if only is not None:
+        options = [options[only]]
+    return s.run('navigation', 'reissue', id='halt', options=options, operator='值班员'), s

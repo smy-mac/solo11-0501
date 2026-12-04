@@ -124,10 +124,13 @@ def passage(s, side, ship):
 
 
 def move(s, d, entering):
+    from . import cycle
     c = s.get('cycle', d['id'])
     require(isinstance(d['operator'], str) and d['operator'], 'INVALID_OPERATOR')
     s.remember('passage_receipt', d['receipt'], d, at=s.at, movement='enter' if entering else 'exit')
-    side = SIDES[c['direction']][0 if entering else 1]
+    entrance = SIDES[c['direction']][0]
+    effective_exit = cycle.exit_side(s, c)
+    side = entrance if entering else effective_exit
     require(d['side'] == side, 'WRONG_SIDE')
     require(c['status'] == 'authorized' and c['phase'] == ('entry' if entering else 'exit'), 'CYCLE_NOT_READY')
     require(d['authorization'] == c['authorization'], 'OLD_AUTHORIZATION')
@@ -146,8 +149,20 @@ def move(s, d, entering):
     else:
         s.db.execute('DELETE FROM locations WHERE ship=?', (first,))
         app = s.get('application', member['application'])
-        s.update('application', app, state='completed')
-    member.update(state='inside' if entering else 'exited', receipt=d['receipt'], detention=None)
+        membership = s.get('membership', f"{c['id']}:{member['application']}", True)
+        if side == SIDES[c['direction']][1]:
+            # Original-heading exit honours the passage application.
+            s.update('application', app, state='completed')
+            outcome = 'completed'
+        else:
+            # A reissued retreat returns the application to the queue with its original ordering.
+            s.update('application', app, state='queued', cycle=None)
+            outcome = 'retreated'
+            if membership:
+                s.update('membership', membership, outcome=outcome, exit_side=side, exit_receipt=d['receipt'])
+        member.update(state='exited', receipt=d['receipt'], exit_side=side, outcome=outcome, detention=None)
+    if entering:
+        member['state'], member['receipt'], member['detention'] = 'inside', d['receipt'], None
     phase = c['phase']
     if entering and not any(m['state'] == 'waiting' for m in c['members']):
         phase = 'transfer'
@@ -190,8 +205,13 @@ def review(s, d):
     return cycle.review(s, d)
 
 
+def reissue(s, d):
+    from . import cycle
+    return cycle.reissue(s, d)
+
+
 COMMANDS = {name: (target(kind), fn) for name, kind, fn in [
     ('configure', 'rules', configure), ('register', 'ship', register), ('apply', 'application', apply),
     ('group', 'cycle', group), ('cancel', 'cycle', cancel), ('sound-draft', 'ship', sound),
     ('enter', 'cycle', lambda s, d: move(s, d, True)), ('exit', 'cycle', lambda s, d: move(s, d, False)),
-    ('review', 'cycle', review)]}
+    ('review', 'cycle', review), ('reissue', 'cycle', reissue)]}
